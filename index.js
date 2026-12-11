@@ -1,10 +1,25 @@
 import { extension_settings, getContext } from "../../../extensions.js";
-import { eventSource, event_types, updateMessageBlock, saveSettingsDebounced } from '../../../../script.js';
+import {
+    eventSource,
+    event_types,
+    updateMessageBlock,
+    saveSettingsDebounced,
+    Generate,
+    addOneMessage,
+    ensureSwipes,
+    syncMesToSwipe,
+    syncSwipeToMes,
+    updateSwipeCounter,
+    cancelDebouncedChatSave,
+    saveChatDebounced,
+    refreshSwipeButtons,
+} from '../../../../script.js';
 
 const extensionName = "SillyKai";
 const extensionFolderPath = `scripts/extensions/third-party/${extensionName}`;
 const defaultSettings = {
     enabled: true,
+    midChatSwipeEnabled: true,
     postProcessingEnabled: false,
     // per-method postprocessing defaults
     removeThoughtsEnabled: true,
@@ -67,6 +82,8 @@ jQuery(async () => {
     if (extension_settings[extensionName].messageColorsEnabled) {
         applyMessageColorsToExistingMessages();
     }
+
+    setupMidChatSwipe();
 
     try {
         eventSource.makeFirst(event_types.CHARACTER_MESSAGE_RENDERED, async (messageId) => {
@@ -636,6 +653,18 @@ async function loadSettings() {
             saveSettingsDebounced();
         });
     }
+
+    if ($('#mid-chat-swipe-toggle').length) {
+        if (typeof extension_settings[extensionName].midChatSwipeEnabled === 'undefined') {
+            extension_settings[extensionName].midChatSwipeEnabled = true;
+        }
+        $('#mid-chat-swipe-toggle').prop('checked', !!extension_settings[extensionName].midChatSwipeEnabled);
+        $('#mid-chat-swipe-toggle').on('change', function () {
+            extension_settings[extensionName].midChatSwipeEnabled = $(this).is(':checked');
+            saveSettingsDebounced();
+            applyMidChatSwipeState();
+        });
+    }
 }
 
 function setupColorPicker(id, settingKey, onChangeCallback) {
@@ -674,4 +703,266 @@ function waitForElement(selector) {
             subtree: true
         });
     });
+}
+
+// ============================================================================
+// Mid-Chat Swipe
+// ============================================================================
+
+let midChatSwipeInProgress = false;
+
+function isMidChatMessageSwipeable(mesId, message, chat) {
+    if (!message || !Array.isArray(chat)) return false;
+    if (mesId < 0 || mesId >= chat.length - 1) return false;
+    if (message.is_user || message.is_system) return false;
+    if (message?.extra?.isSmallSys) return false;
+    if (message?.extra?.swipeable === false) return false;
+    return true;
+}
+
+function clearMidChatMessageData(message) {
+    if (message?.extra && typeof message.extra === 'object') {
+        delete message.extra.memory;
+        delete message.extra.display_text;
+        delete message.extra.media;
+        delete message.extra.inline_image;
+        delete message.extra.files;
+        delete message.extra.fileLength;
+        delete message.extra.generationType;
+        delete message.extra.negative;
+        delete message.extra.title;
+        delete message.extra.append_title;
+    }
+    if (message) {
+        delete message.gen_started;
+        delete message.gen_finished;
+    }
+}
+
+function applyMidChatSwipeState() {
+    const enabled = !!extension_settings[extensionName]?.midChatSwipeEnabled;
+    document.body.classList.toggle('sillykai-mid-chat-swipe', enabled);
+    refreshMidChatSwipeUI();
+}
+
+function refreshMidChatSwipeUI() {
+    const enabled = !!extension_settings[extensionName]?.midChatSwipeEnabled;
+    const chatEl = $('#chat');
+    if (!chatEl.length) return;
+
+    const messageElements = chatEl.children('.mes[mesid]');
+    if (!enabled) {
+        messageElements.removeClass('sillykai-mid-swipeable sillykai-has-swipes sillykai-last-swipe');
+        return;
+    }
+
+    const ctx = getContext();
+    const chat = ctx?.chat;
+    if (!Array.isArray(chat) || chat.length === 0) return;
+
+    messageElements.each((_, div) => {
+        const mesId = Number(div.getAttribute('mesid'));
+        const message = chat[mesId];
+        const swipeable = isMidChatMessageSwipeable(mesId, message, chat);
+
+        div.classList.toggle('sillykai-mid-swipeable', swipeable);
+        if (!swipeable) {
+            div.classList.remove('sillykai-has-swipes', 'sillykai-last-swipe');
+            return;
+        }
+
+        const swipesLen = Array.isArray(message.swipes) ? message.swipes.length : 1;
+        const swipeId = Number(message.swipe_id ?? 0);
+        const hasSwipes = swipesLen > 1;
+        const isLastSwipe = swipeId >= swipesLen - 1;
+
+        div.classList.toggle('sillykai-has-swipes', hasSwipes);
+        div.classList.toggle('sillykai-last-swipe', isLastSwipe);
+
+        const counterEl = div.querySelector('.swipes-counter');
+        if (counterEl) {
+            counterEl.hidden = false;
+            counterEl.textContent = `${swipeId + 1}/${swipesLen}`;
+        }
+    });
+}
+
+async function performMidChatSwipe(mesId, direction) {
+    if (midChatSwipeInProgress) return;
+
+    const ctx = getContext();
+    const chat = ctx?.chat;
+    if (!Array.isArray(chat) || !isMidChatMessageSwipeable(mesId, chat[mesId], chat)) {
+        return;
+    }
+
+    // Prevent swiping while a generation is already running
+    if ($('#mes_stop').is(':visible') || document.body.dataset.swiping === 'true') {
+        toastr.warning('Cannot swipe while generating. Stop the request and try again.', 'Swipe aborted');
+        return;
+    }
+
+    midChatSwipeInProgress = true;
+    try {
+        cancelDebouncedChatSave();
+
+        const message = chat[mesId];
+        if (ensureSwipes(message)) {
+            syncMesToSwipe(mesId);
+        } else {
+            syncMesToSwipe(mesId);
+        }
+
+        const originalSwipeId = Number(message.swipe_id ?? 0);
+        const swipesLen = Array.isArray(message.swipes) ? message.swipes.length : 1;
+
+        if (direction === 'left') {
+            if (swipesLen <= 1) return;
+            const newSwipeId = originalSwipeId - 1 < 0 ? swipesLen - 1 : originalSwipeId - 1;
+            await switchMidChatSwipeInPlace(mesId, newSwipeId, originalSwipeId);
+            return;
+        }
+
+        // direction === 'right'
+        const newSwipeId = originalSwipeId + 1;
+        if (newSwipeId < swipesLen) {
+            await switchMidChatSwipeInPlace(mesId, newSwipeId, originalSwipeId);
+            return;
+        }
+
+        // Overswipe right: generate a new swipe as if mesId were the last message
+        await generateMidChatSwipeInPlace(mesId, newSwipeId, originalSwipeId);
+    } catch (err) {
+        console.error('[SillyKai] Mid-chat swipe error:', err);
+        toastr.error('Mid-chat swipe failed. See console for details.');
+    } finally {
+        midChatSwipeInProgress = false;
+        refreshMidChatSwipeUI();
+    }
+}
+
+async function switchMidChatSwipeInPlace(mesId, newSwipeId, originalSwipeId) {
+    const ctx = getContext();
+    const chat = ctx.chat;
+
+    chat[mesId].swipe_id = newSwipeId;
+    clearMidChatMessageData(chat[mesId]);
+
+    if (syncSwipeToMes(mesId, newSwipeId) === false) {
+        chat[mesId].swipe_id = originalSwipeId;
+        syncSwipeToMes(mesId, originalSwipeId);
+        toastr.error(`Failed to switch swipe on message #${mesId}.`);
+        return;
+    }
+
+    addOneMessage(chat[mesId], { type: 'swipe', forceId: mesId, scroll: false, showSwipes: false });
+    await updateSwipeCounter(mesId);
+    await eventSource.emit(event_types.MESSAGE_SWIPED, mesId);
+    saveChatDebounced();
+}
+
+async function generateMidChatSwipeInPlace(mesId, newSwipeId, originalSwipeId) {
+    const ctx = getContext();
+    const chat = ctx.chat;
+    const chatEl = $('#chat');
+    const thisMesDiv = chatEl.children(`.mes[mesid="${mesId}"]`);
+    if (!thisMesDiv.length) return;
+
+    // Prepare the target message for a new swipe
+    chat[mesId].swipe_id = newSwipeId;
+    clearMidChatMessageData(chat[mesId]);
+
+    thisMesDiv.find('.mes_text').html('...');
+    thisMesDiv.find('.mes_timer').html('');
+    thisMesDiv.find('.tokenCounterDisplay').text('');
+    await updateSwipeCounter(mesId);
+
+    // Temporarily splice tail messages out of chat[] so Generate('swipe'), World Info,
+    // Author's Note, and streaming treat mesId as the last message, while keeping
+    // their DOM nodes visible and slightly dimmed.
+    const savedTailMessages = chat.splice(mesId + 1);
+    const $tailElements = chatEl.children('.mes[mesid]').filter((_, el) => Number(el.getAttribute('mesid')) > mesId);
+    const $prevLastMes = chatEl.children('.mes.last_mes');
+
+    $tailElements.addClass('sillykai-mid-swipe-dimmed');
+    $prevLastMes.removeClass('last_mes');
+    thisMesDiv.addClass('last_mes');
+    document.body.dataset.swiping = 'true';
+
+    try {
+        await eventSource.emit(event_types.MESSAGE_SWIPED, mesId);
+        await Generate('swipe');
+    } finally {
+        // Always restore the tail messages and DOM classes
+        delete document.body.dataset.swiping;
+        thisMesDiv.removeClass('last_mes');
+
+        if (savedTailMessages.length > 0) {
+            chat.push(...savedTailMessages);
+        }
+        $tailElements.removeClass('sillykai-mid-swipe-dimmed');
+        chatEl.children('.mes[mesid]').last().addClass('last_mes');
+
+        // If generation was cancelled or failed before creating the new swipe, revert cleanly
+        const currentMsg = chat[mesId];
+        const hasNewSwipe = Array.isArray(currentMsg?.swipes) &&
+            newSwipeId < currentMsg.swipes.length &&
+            typeof currentMsg.swipes[newSwipeId] === 'string' &&
+            currentMsg.swipes[newSwipeId].length > 0;
+
+        if (!hasNewSwipe && currentMsg) {
+            currentMsg.swipe_id = originalSwipeId;
+            syncSwipeToMes(mesId, originalSwipeId);
+            addOneMessage(currentMsg, { type: 'swipe', forceId: mesId, scroll: false, showSwipes: false });
+        }
+
+        await updateSwipeCounter(mesId);
+        refreshSwipeButtons();
+        refreshMidChatSwipeUI();
+        saveChatDebounced();
+    }
+}
+
+function setupMidChatSwipe() {
+    applyMidChatSwipeState();
+
+    $(document).on('click', '.mes.sillykai-mid-swipeable:not(.last_mes) .swipe_left', async function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        const mesId = Number($(this).closest('.mes').attr('mesid'));
+        if (!Number.isNaN(mesId)) {
+            await performMidChatSwipe(mesId, 'left');
+        }
+    });
+
+    $(document).on('click', '.mes.sillykai-mid-swipeable:not(.last_mes) .swipe_right', async function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        const mesId = Number($(this).closest('.mes').attr('mesid'));
+        if (!Number.isNaN(mesId)) {
+            await performMidChatSwipe(mesId, 'right');
+        }
+    });
+
+    const eventsToWatch = [
+        'CHAT_CHANGED',
+        'MESSAGE_RECEIVED',
+        'MESSAGE_SENT',
+        'MESSAGE_DELETED',
+        'MESSAGE_SWIPED',
+        'CHARACTER_MESSAGE_RENDERED',
+        'MORE_MESSAGES_LOADED',
+        'GENERATION_ENDED',
+        'GENERATION_STOPPED',
+    ];
+
+    for (const evtName of eventsToWatch) {
+        const evt = event_types?.[evtName];
+        if (evt) {
+            eventSource.on(evt, () => {
+                // Defer slightly so SillyTavern's own refreshSwipeButtons() finishes first
+                setTimeout(refreshMidChatSwipeUI, 0);
+            });
+        }
+    }
 }

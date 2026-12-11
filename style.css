@@ -42,3 +42,33 @@ input:checked + .slider {
 input:checked + .slider:before {
     transform: translateX(14px);
 }
+
+/* Mid-Chat Swipe: show swipe controls on non-last AI messages */
+body.sillykai-mid-chat-swipe:not(.hideAllSwipeButtons) .mes.sillykai-mid-swipeable:not(.last_mes) .swipe_right,
+body.sillykai-mid-chat-swipe:not(.hideAllSwipeButtons) .mes.sillykai-mid-swipeable:not(.last_mes) .swipes-counter {
+    opacity: 0.3 !important;
+    visibility: visible !important;
+    interactivity: auto !important;
+    pointer-events: auto !important;
+}
+
+body.sillykai-mid-chat-swipe:not(.hideAllSwipeButtons) .mes.sillykai-mid-swipeable.sillykai-last-swipe:not(.last_mes) :is(.swipe_right, .swipes-counter) {
+    opacity: 0.7 !important;
+}
+
+body.sillykai-mid-chat-swipe:not(.hideAllSwipeButtons) .mes.sillykai-mid-swipeable.sillykai-has-swipes:not(.last_mes) .swipe_left {
+    opacity: 0.3 !important;
+    visibility: visible !important;
+    interactivity: auto !important;
+    pointer-events: auto !important;
+}
+
+body.sillykai-mid-chat-swipe:not(.hideAllSwipeButtons) .mes.sillykai-mid-swipeable:not(.last_mes) :is(.swipe_left, .swipe_right):hover {
+    opacity: 1 !important;
+}
+
+.mes.sillykai-mid-swipe-dimmed {
+    opacity: 0.7;
+    pointer-events: none;
+    transition: opacity 0.2s ease;
+}
